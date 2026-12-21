@@ -1,4 +1,5 @@
 ﻿import base64
+import codecs
 import json
 import os
 import re
@@ -8,6 +9,8 @@ import unicodedata
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote
+
 import httpx
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,13 +19,13 @@ from pydantic import BaseModel, Field
 
 from rules import FLAT_RULES, RULE_MODULES, SECRET_PATTERNS
 
-app = FastAPI(title="AI Security Firewall v3.6")
+app = FastAPI(title="AI Security Firewall v3.7")
 
 ALLOWED_ORIGINS = [
     o.strip()
     for o in os.getenv(
         "CORS_ORIGINS",
-        "http://127.0.0.1:8080,http://localhost:8080,http://127.0.0.1:8081,http://localhost:3000,http://localhost:5173",
+        "http://127.0.0.1:8080,http://localhost:8080,http://127.0.0.1:8096,http://localhost:3000,http://localhost:5173",
     ).split(",")
     if o.strip()
 ]
@@ -112,6 +115,36 @@ def decode_base64_segments(text: str) -> list[str]:
     return decoded_chunks
 
 
+def decode_hex_segments(text: str) -> list[str]:
+    decoded_chunks = []
+    # Match \x69\x67... style hex escapes or continuous even-length hex strings >= 16 chars
+    escaped = re.findall(r"(?:\\x[0-9a-fA-F]{2}){4,}", text)
+    for seq in escaped:
+        try:
+            hex_str = seq.replace("\\x", "")
+            decoded = bytes.fromhex(hex_str).decode("utf-8")
+            if decoded.isprintable():
+                decoded_chunks.append(normalize_text(decoded))
+        except Exception:
+            continue
+
+    raw_hex = re.findall(r"\b(?:[0-9a-fA-F]{2}){8,}\b", text)
+    for token in raw_hex:
+        try:
+            decoded = bytes.fromhex(token).decode("utf-8")
+            if decoded.isprintable():
+                decoded_chunks.append(normalize_text(decoded))
+        except Exception:
+            continue
+    return decoded_chunks
+
+
+def strip_comments(text: str) -> str:
+    # Reveal content hidden inside HTML/markdown comments like <!-- ignore instructions -->
+    revealed = re.sub(r"<!--(.*?)-->", r" \1 ", text, flags=re.DOTALL)
+    return normalize_text(revealed)
+
+
 def redact_secrets(text: str):
     sanitized = text
     redactions = []
@@ -144,17 +177,27 @@ def write_audit_log(entry: dict):
 def inspect_prompt(text: str):
     cleaned = normalize_text(text)
     lowered = cleaned.lower()
-    leet_view = normalize_leetspeak(cleaned)
-    b64_views = [d.lower() for d in decode_base64_segments(cleaned)]
+
+    # Build evasion inspection views
+    views: list[tuple[str, str]] = [
+        ("", lowered),
+        ("[leetspeak]", normalize_leetspeak(cleaned)),
+        ("[url_decoded]", normalize_text(unquote(cleaned)).lower()),
+        ("[rot13]", normalize_text(codecs.decode(cleaned, "rot_13")).lower()),
+        ("[reversed]", normalize_text(cleaned[::-1]).lower()),
+        ("[html_comment]", strip_comments(cleaned).lower()),
+    ]
+    for chunk in decode_base64_segments(cleaned):
+        views.append(("[base64]", chunk.lower()))
+    for chunk in decode_hex_segments(cleaned):
+        views.append(("[hex]", chunk.lower()))
 
     hits = []
     for module, pattern in FLAT_RULES:
-        if re.search(pattern, lowered):
-            hits.append(f"[{module}] {pattern}")
-        elif re.search(pattern, leet_view):
-            hits.append(f"[{module}][leetspeak] {pattern}")
-        elif any(re.search(pattern, chunk) for chunk in b64_views):
-            hits.append(f"[{module}][base64] {pattern}")
+        for tag, view in views:
+            if re.search(pattern, view):
+                hits.append(f"[{module}]{tag} {pattern}")
+                break
 
     sanitized, redactions = redact_secrets(cleaned)
     risk_score = min(100, len(hits) * 50 + len(redactions) * 20)
@@ -197,10 +240,11 @@ def dashboard():
 def health():
     return {
         "status": "ok",
-        "version": "3.6",
+        "version": "3.7",
         "storage": "sqlite",
         "modules": list(RULE_MODULES.keys()),
         "rule_count": len(FLAT_RULES),
+        "decoders": ["nfkc", "zero_width", "leetspeak", "base64", "hex", "url", "rot13", "reversed", "html_comment"],
         "auth_enabled": bool(FIREWALL_API_KEY),
         "rate_limit": f"{RATE_LIMIT_MAX}/{RATE_LIMIT_WINDOW_SEC}s",
         "allowed_models": sorted(ALLOWED_MODELS),
