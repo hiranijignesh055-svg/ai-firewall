@@ -1,6 +1,7 @@
 ﻿import json
 import os
 import re
+import sqlite3
 import time
 import unicodedata
 from collections import defaultdict, deque
@@ -12,9 +13,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="AI Security Firewall v3.3")
+app = FastAPI(title="AI Security Firewall v3.4")
 
-# Allow frontend dev servers to call the API cleanly
 ALLOWED_ORIGINS = [
     o.strip()
     for o in os.getenv(
@@ -31,7 +31,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-LOG_FILE = Path("audit.jsonl")
+LEGACY_LOG_FILE = Path("audit.jsonl")
+DB_FILE = Path(os.getenv("AUDIT_DB_PATH", "audit.db"))
 DASHBOARD_FILE = Path("dashboard.html")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 FIREWALL_API_KEY = os.getenv("FIREWALL_API_KEY", "").strip()
@@ -72,6 +73,67 @@ class ProxyRequest(BaseModel):
     model: str = "qwen2.5:0.5b"
 
 
+def get_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with get_db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                action TEXT NOT NULL,
+                risk_score INTEGER NOT NULL,
+                injection_matches TEXT NOT NULL,
+                redactions TEXT NOT NULL,
+                sanitized_prompt TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_risk ON audit_logs(risk_score)"
+        )
+
+        # Auto-migrate existing audit.jsonl on first run if DB is empty
+        count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+        if count == 0 and LEGACY_LOG_FILE.exists():
+            rows = []
+            for line in LEGACY_LOG_FILE.read_text(encoding="utf-8").splitlines():
+                try:
+                    item = json.loads(line)
+                    rows.append(
+                        (
+                            item.get("timestamp", datetime.now(timezone.utc).isoformat()),
+                            item.get("action", "ALLOW"),
+                            int(item.get("risk_score", 0)),
+                            json.dumps(item.get("injection_matches", [])),
+                            json.dumps(item.get("redactions", [])),
+                            item.get("sanitized_prompt", ""),
+                        )
+                    )
+                except Exception:
+                    continue
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT INTO audit_logs
+                    (timestamp, action, risk_score, injection_matches, redactions, sanitized_prompt)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+
+
+init_db()
+
+
 def normalize_text(text: str) -> str:
     normalized = unicodedata.normalize("NFKC", text)
     normalized = re.sub(r"[\u200b-\u200f\ufeff]", "", normalized)
@@ -90,8 +152,22 @@ def redact_secrets(text: str):
 
 
 def write_audit_log(entry: dict):
-    with LOG_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry) + "\n")
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO audit_logs
+            (timestamp, action, risk_score, injection_matches, redactions, sanitized_prompt)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry["timestamp"],
+                entry["action"],
+                entry["risk_score"],
+                json.dumps(entry["injection_matches"]),
+                json.dumps(entry["redactions"]),
+                entry["sanitized_prompt"],
+            ),
+        )
 
 
 def inspect_prompt(text: str):
@@ -149,7 +225,8 @@ def dashboard():
 def health():
     return {
         "status": "ok",
-        "version": "3.3",
+        "version": "3.4",
+        "storage": "sqlite",
         "auth_enabled": bool(FIREWALL_API_KEY),
         "rate_limit": f"{RATE_LIMIT_MAX}/{RATE_LIMIT_WINDOW_SEC}s",
         "allowed_models": sorted(ALLOWED_MODELS),
@@ -232,34 +309,57 @@ async def proxy(
 def get_logs(
     limit: int = Query(default=20, ge=1, le=200),
     action: str | None = Query(default=None),
+    min_risk: int | None = Query(default=None, ge=0, le=100),
+    q: str | None = Query(default=None),
 ):
-    if not LOG_FILE.exists():
-        return {"count": 0, "events": []}
-    lines = LOG_FILE.read_text(encoding="utf-8").splitlines()
-    events = []
-    for line in lines:
-        try:
-            item = json.loads(line)
-            if action and item.get("action") != action.upper():
-                continue
-            events.append(item)
-        except Exception:
-            continue
-    sliced = list(reversed(events[-limit:]))
-    return {"count": len(sliced), "events": sliced}
+    conditions = []
+    params = []
+
+    if action:
+        conditions.append("action = ?")
+        params.append(action.upper())
+    if min_risk is not None:
+        conditions.append("risk_score >= ?")
+        params.append(min_risk)
+    if q:
+        conditions.append("sanitized_prompt LIKE ?")
+        params.append(f"%{q}%")
+
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    sql = f"""
+        SELECT timestamp, action, risk_score, injection_matches, redactions, sanitized_prompt
+        FROM audit_logs
+        {where_clause}
+        ORDER BY id DESC
+        LIMIT ?
+    """
+    params.append(limit)
+
+    with get_db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+
+    events = [
+        {
+            "timestamp": row["timestamp"],
+            "action": row["action"],
+            "risk_score": row["risk_score"],
+            "injection_matches": json.loads(row["injection_matches"]),
+            "redactions": json.loads(row["redactions"]),
+            "sanitized_prompt": row["sanitized_prompt"],
+        }
+        for row in rows
+    ]
+    return {"count": len(events), "events": events}
 
 
 @app.get("/api/stats")
 def get_stats():
-    if not LOG_FILE.exists():
-        return {"total": 0, "ALLOW": 0, "REDACT": 0, "BLOCK": 0}
     counts = {"ALLOW": 0, "REDACT": 0, "BLOCK": 0}
-    lines = LOG_FILE.read_text(encoding="utf-8").splitlines()
-    for line in lines:
-        try:
-            action = json.loads(line).get("action")
-            if action in counts:
-                counts[action] += 1
-        except Exception:
-            continue
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT action, COUNT(*) AS cnt FROM audit_logs GROUP BY action"
+        ).fetchall()
+    for row in rows:
+        if row["action"] in counts:
+            counts[row["action"]] = row["cnt"]
     return {"total": sum(counts.values()), **counts}
