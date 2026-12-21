@@ -1,6 +1,10 @@
-﻿audit.jsonl
-__pycache__/
+﻿__pycache__/
 *.pyc
-.env
 .venv/
 venv/
+.env
+audit.jsonl
+audit.db
+audit.db-journal
+audit.db-wal
+audit.db-shm
