@@ -1,0 +1,14 @@
+﻿services:
+  ai-firewall:
+    build: .
+    container_name: ai-firewall
+    ports:
+      - "8080:8080"
+    environment:
+      - OLLAMA_URL=http://host.docker.internal:11434/api/chat
+      - FIREWALL_API_KEY=${FIREWALL_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./audit.jsonl:/app/audit.jsonl
+    restart: unless-stopped
