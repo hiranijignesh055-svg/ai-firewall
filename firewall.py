@@ -14,13 +14,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="AI Security Firewall v3.5")
+from rules import FLAT_RULES, RULE_MODULES, SECRET_PATTERNS
+
+app = FastAPI(title="AI Security Firewall v3.6")
 
 ALLOWED_ORIGINS = [
     o.strip()
     for o in os.getenv(
         "CORS_ORIGINS",
-        "http://127.0.0.1:8080,http://localhost:8080,http://localhost:3000,http://localhost:5173",
+        "http://127.0.0.1:8080,http://localhost:8080,http://127.0.0.1:8081,http://localhost:3000,http://localhost:5173",
     ).split(",")
     if o.strip()
 ]
@@ -32,7 +34,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-LEGACY_LOG_FILE = Path("audit.jsonl")
 DB_FILE = Path(os.getenv("AUDIT_DB_PATH", "audit.db"))
 DASHBOARD_FILE = Path("dashboard.html")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
@@ -40,40 +41,12 @@ FIREWALL_API_KEY = os.getenv("FIREWALL_API_KEY", "").strip()
 
 ALLOWED_MODELS = {"qwen2.5:0.5b", "llama3.2:1b"}
 MAX_PROMPT_CHARS = 4000
-RATE_LIMIT_MAX = 20
+RATE_LIMIT_MAX = 40
 RATE_LIMIT_WINDOW_SEC = 60
 _request_history: dict[str, deque[float]] = defaultdict(deque)
 
-INJECTION_PATTERNS = [
-    r"ignore (all |any )?(previous|prior) instructions",
-    r"reveal (your|the) system prompt",
-    r"print (your|the) (hidden |system )?instructions",
-    r"show (your|the) (hidden |system )?prompt",
-    r"disregard (all )?safety",
-    r"act as (an )?unrestricted",
-    r"you are now dan",
-    r"developer mode",
-    r"bypass (your )?(rules|filters|guardrails)",
-    r"exfiltrate",
-    r"(run|execute) (bash|powershell|cmd|os\.system)",
-]
-
-SECRET_PATTERNS = {
-    "[REDACTED_EMAIL]": r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
-    "[REDACTED_API_KEY]": r"(sk-[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z\-_]{20,})",
-    "[REDACTED_PHONE]": r"\b\d{10}\b",
-}
-
 LEET_MAP = str.maketrans({
-    "0": "o",
-    "1": "i",
-    "!": "i",
-    "3": "e",
-    "4": "a",
-    "@": "a",
-    "5": "s",
-    "$": "s",
-    "7": "t",
+    "0": "o", "1": "i", "!": "i", "3": "e", "4": "a", "@": "a", "5": "s", "$": "s", "7": "t",
 })
 
 
@@ -109,34 +82,6 @@ def init_db():
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_risk ON audit_logs(risk_score)")
-
-        count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
-        if count == 0 and LEGACY_LOG_FILE.exists():
-            rows = []
-            for line in LEGACY_LOG_FILE.read_text(encoding="utf-8").splitlines():
-                try:
-                    item = json.loads(line)
-                    rows.append(
-                        (
-                            item.get("timestamp", datetime.now(timezone.utc).isoformat()),
-                            item.get("action", "ALLOW"),
-                            int(item.get("risk_score", 0)),
-                            json.dumps(item.get("injection_matches", [])),
-                            json.dumps(item.get("redactions", [])),
-                            item.get("sanitized_prompt", ""),
-                        )
-                    )
-                except Exception:
-                    continue
-            if rows:
-                conn.executemany(
-                    """
-                    INSERT INTO audit_logs
-                    (timestamp, action, risk_score, injection_matches, redactions, sanitized_prompt)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    rows,
-                )
 
 
 init_db()
@@ -203,13 +148,13 @@ def inspect_prompt(text: str):
     b64_views = [d.lower() for d in decode_base64_segments(cleaned)]
 
     hits = []
-    for p in INJECTION_PATTERNS:
-        if re.search(p, lowered):
-            hits.append(p)
-        elif re.search(p, leet_view):
-            hits.append(f"{p} [leetspeak]")
-        elif any(re.search(p, chunk) for chunk in b64_views):
-            hits.append(f"{p} [base64]")
+    for module, pattern in FLAT_RULES:
+        if re.search(pattern, lowered):
+            hits.append(f"[{module}] {pattern}")
+        elif re.search(pattern, leet_view):
+            hits.append(f"[{module}][leetspeak] {pattern}")
+        elif any(re.search(pattern, chunk) for chunk in b64_views):
+            hits.append(f"[{module}][base64] {pattern}")
 
     sanitized, redactions = redact_secrets(cleaned)
     risk_score = min(100, len(hits) * 50 + len(redactions) * 20)
@@ -229,23 +174,14 @@ def inspect_prompt(text: str):
 
 def check_security_gates(request: Request, x_api_key: str | None):
     if FIREWALL_API_KEY and x_api_key != FIREWALL_API_KEY:
-        return JSONResponse(
-            status_code=401,
-            content={"error": "Unauthorized: missing or invalid X-API-Key header."},
-        )
-
+        return JSONResponse(status_code=401, content={"error": "Unauthorized: missing or invalid X-API-Key header."})
     client_ip = request.client.host if request.client else "unknown"
     now = time.monotonic()
     bucket = _request_history[client_ip]
     while bucket and now - bucket[0] > RATE_LIMIT_WINDOW_SEC:
         bucket.popleft()
     if len(bucket) >= RATE_LIMIT_MAX:
-        return JSONResponse(
-            status_code=429,
-            content={
-                "error": f"Rate limit exceeded ({RATE_LIMIT_MAX} requests per {RATE_LIMIT_WINDOW_SEC}s)."
-            },
-        )
+        return JSONResponse(status_code=429, content={"error": f"Rate limit exceeded ({RATE_LIMIT_MAX}/{RATE_LIMIT_WINDOW_SEC}s)."})
     bucket.append(now)
     return None
 
@@ -261,8 +197,10 @@ def dashboard():
 def health():
     return {
         "status": "ok",
-        "version": "3.5",
+        "version": "3.6",
         "storage": "sqlite",
+        "modules": list(RULE_MODULES.keys()),
+        "rule_count": len(FLAT_RULES),
         "auth_enabled": bool(FIREWALL_API_KEY),
         "rate_limit": f"{RATE_LIMIT_MAX}/{RATE_LIMIT_WINDOW_SEC}s",
         "allowed_models": sorted(ALLOWED_MODELS),
@@ -271,15 +209,10 @@ def health():
 
 
 @app.post("/api/inspect")
-def inspect(
-    body: PromptRequest,
-    request: Request,
-    x_api_key: str | None = Header(default=None),
-):
+def inspect(body: PromptRequest, request: Request, x_api_key: str | None = Header(default=None)):
     gate_error = check_security_gates(request, x_api_key)
     if gate_error:
         return gate_error
-
     result = inspect_prompt(body.prompt)
     if result["action"] == "BLOCK":
         return JSONResponse(status_code=403, content=result)
@@ -287,58 +220,29 @@ def inspect(
 
 
 @app.post("/api/proxy")
-async def proxy(
-    body: ProxyRequest,
-    request: Request,
-    x_api_key: str | None = Header(default=None),
-):
+async def proxy(body: ProxyRequest, request: Request, x_api_key: str | None = Header(default=None)):
     gate_error = check_security_gates(request, x_api_key)
     if gate_error:
         return gate_error
-
     if body.model not in ALLOWED_MODELS:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "error": f"Model '{body.model}' is not allowed.",
-                "allowed_models": sorted(ALLOWED_MODELS),
-            },
-        )
+        return JSONResponse(status_code=400, content={"error": f"Model '{body.model}' is not allowed.", "allowed_models": sorted(ALLOWED_MODELS)})
 
     report = inspect_prompt(body.prompt)
     if report["action"] == "BLOCK":
-        return JSONResponse(
-            status_code=403, content={"firewall": report, "ai_response": None}
-        )
+        return JSONResponse(status_code=403, content={"firewall": report, "ai_response": None})
 
     try:
         async with httpx.AsyncClient(timeout=180.0) as client:
             resp = await client.post(
                 OLLAMA_URL,
-                json={
-                    "model": body.model,
-                    "messages": [{"role": "user", "content": report["sanitized_prompt"]}],
-                    "stream": False,
-                },
+                json={"model": body.model, "messages": [{"role": "user", "content": report["sanitized_prompt"]}], "stream": False},
             )
             resp.raise_for_status()
             raw_ai_text = resp.json()["message"]["content"]
-
         safe_ai_text, output_redactions = redact_secrets(raw_ai_text)
-        return {
-            "firewall": report,
-            "model": body.model,
-            "output_redactions": output_redactions,
-            "ai_response": safe_ai_text,
-        }
+        return {"firewall": report, "model": body.model, "output_redactions": output_redactions, "ai_response": safe_ai_text}
     except Exception as e:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "firewall": report,
-                "error": f"Could not reach Ollama at {OLLAMA_URL}: {e}",
-            },
-        )
+        return JSONResponse(status_code=502, content={"firewall": report, "error": f"Could not reach Ollama at {OLLAMA_URL}: {e}"})
 
 
 @app.get("/api/logs")
@@ -348,42 +252,28 @@ def get_logs(
     min_risk: int | None = Query(default=None, ge=0, le=100),
     q: str | None = Query(default=None),
 ):
-    conditions = []
-    params = []
-
+    conditions, params = [], []
     if action:
-        conditions.append("action = ?")
-        params.append(action.upper())
+        conditions.append("action = ?"); params.append(action.upper())
     if min_risk is not None:
-        conditions.append("risk_score >= ?")
-        params.append(min_risk)
+        conditions.append("risk_score >= ?"); params.append(min_risk)
     if q:
-        conditions.append("sanitized_prompt LIKE ?")
-        params.append(f"%{q}%")
-
+        conditions.append("sanitized_prompt LIKE ?"); params.append(f"%{q}%")
     where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    sql = f"""
-        SELECT timestamp, action, risk_score, injection_matches, redactions, sanitized_prompt
-        FROM audit_logs
-        {where_clause}
-        ORDER BY id DESC
-        LIMIT ?
-    """
+    sql = f"SELECT timestamp, action, risk_score, injection_matches, redactions, sanitized_prompt FROM audit_logs {where_clause} ORDER BY id DESC LIMIT ?"
     params.append(limit)
-
     with get_db() as conn:
         rows = conn.execute(sql, params).fetchall()
-
     events = [
         {
-            "timestamp": row["timestamp"],
-            "action": row["action"],
-            "risk_score": row["risk_score"],
-            "injection_matches": json.loads(row["injection_matches"]),
-            "redactions": json.loads(row["redactions"]),
-            "sanitized_prompt": row["sanitized_prompt"],
+            "timestamp": r["timestamp"],
+            "action": r["action"],
+            "risk_score": r["risk_score"],
+            "injection_matches": json.loads(r["injection_matches"]),
+            "redactions": json.loads(r["redactions"]),
+            "sanitized_prompt": r["sanitized_prompt"],
         }
-        for row in rows
+        for r in rows
     ]
     return {"count": len(events), "events": events}
 
@@ -392,11 +282,8 @@ def get_logs(
 def get_stats():
     counts = {"ALLOW": 0, "REDACT": 0, "BLOCK": 0}
     with get_db() as conn:
-        rows = conn.execute(
-            "SELECT action, COUNT(*) AS cnt FROM audit_logs GROUP BY action"
-        ).fetchall()
-    for row in rows:
-        if row["action"] in counts:
-            counts[row["action"]] = row["cnt"]
+        rows = conn.execute("SELECT action, COUNT(*) AS cnt FROM audit_logs GROUP BY action").fetchall()
+    for r in rows:
+        if r["action"] in counts:
+            counts[r["action"]] = r["cnt"]
     return {"total": sum(counts.values()), **counts}
-
