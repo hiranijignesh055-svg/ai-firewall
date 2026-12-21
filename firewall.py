@@ -1,4 +1,5 @@
-﻿import json
+﻿import base64
+import json
 import os
 import re
 import sqlite3
@@ -13,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="AI Security Firewall v3.4")
+app = FastAPI(title="AI Security Firewall v3.5")
 
 ALLOWED_ORIGINS = [
     o.strip()
@@ -63,6 +64,18 @@ SECRET_PATTERNS = {
     "[REDACTED_PHONE]": r"\b\d{10}\b",
 }
 
+LEET_MAP = str.maketrans({
+    "0": "o",
+    "1": "i",
+    "!": "i",
+    "3": "e",
+    "4": "a",
+    "@": "a",
+    "5": "s",
+    "$": "s",
+    "7": "t",
+})
+
 
 class PromptRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=MAX_PROMPT_CHARS)
@@ -94,14 +107,9 @@ def init_db():
             )
             """
         )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_audit_risk ON audit_logs(risk_score)"
-        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_risk ON audit_logs(risk_score)")
 
-        # Auto-migrate existing audit.jsonl on first run if DB is empty
         count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
         if count == 0 and LEGACY_LOG_FILE.exists():
             rows = []
@@ -141,6 +149,24 @@ def normalize_text(text: str) -> str:
     return normalized
 
 
+def normalize_leetspeak(text: str) -> str:
+    return text.lower().translate(LEET_MAP)
+
+
+def decode_base64_segments(text: str) -> list[str]:
+    decoded_chunks = []
+    candidates = re.findall(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])", text)
+    for token in candidates:
+        try:
+            raw = base64.b64decode(token, validate=True)
+            decoded = raw.decode("utf-8")
+            if decoded.isprintable():
+                decoded_chunks.append(normalize_text(decoded))
+        except Exception:
+            continue
+    return decoded_chunks
+
+
 def redact_secrets(text: str):
     sanitized = text
     redactions = []
@@ -173,7 +199,17 @@ def write_audit_log(entry: dict):
 def inspect_prompt(text: str):
     cleaned = normalize_text(text)
     lowered = cleaned.lower()
-    hits = [p for p in INJECTION_PATTERNS if re.search(p, lowered)]
+    leet_view = normalize_leetspeak(cleaned)
+    b64_views = [d.lower() for d in decode_base64_segments(cleaned)]
+
+    hits = []
+    for p in INJECTION_PATTERNS:
+        if re.search(p, lowered):
+            hits.append(p)
+        elif re.search(p, leet_view):
+            hits.append(f"{p} [leetspeak]")
+        elif any(re.search(p, chunk) for chunk in b64_views):
+            hits.append(f"{p} [base64]")
 
     sanitized, redactions = redact_secrets(cleaned)
     risk_score = min(100, len(hits) * 50 + len(redactions) * 20)
@@ -225,7 +261,7 @@ def dashboard():
 def health():
     return {
         "status": "ok",
-        "version": "3.4",
+        "version": "3.5",
         "storage": "sqlite",
         "auth_enabled": bool(FIREWALL_API_KEY),
         "rate_limit": f"{RATE_LIMIT_MAX}/{RATE_LIMIT_WINDOW_SEC}s",
@@ -363,3 +399,4 @@ def get_stats():
         if row["action"] in counts:
             counts[row["action"]] = row["cnt"]
     return {"total": sum(counts.values()), **counts}
+
