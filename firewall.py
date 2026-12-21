@@ -7,17 +7,37 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 import httpx
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-app = FastAPI(title="AI Security Firewall v3.2")
+app = FastAPI(title="AI Security Firewall v3.3")
+
+# Allow frontend dev servers to call the API cleanly
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "CORS_ORIGINS",
+        "http://127.0.0.1:8080,http://localhost:8080,http://localhost:3000,http://localhost:5173",
+    ).split(",")
+    if o.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 LOG_FILE = Path("audit.jsonl")
 DASHBOARD_FILE = Path("dashboard.html")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 FIREWALL_API_KEY = os.getenv("FIREWALL_API_KEY", "").strip()
 
+ALLOWED_MODELS = {"qwen2.5:0.5b", "llama3.2:1b"}
+MAX_PROMPT_CHARS = 4000
 RATE_LIMIT_MAX = 20
 RATE_LIMIT_WINDOW_SEC = 60
 _request_history: dict[str, deque[float]] = defaultdict(deque)
@@ -44,11 +64,11 @@ SECRET_PATTERNS = {
 
 
 class PromptRequest(BaseModel):
-    prompt: str
+    prompt: str = Field(..., min_length=1, max_length=MAX_PROMPT_CHARS)
 
 
 class ProxyRequest(BaseModel):
-    prompt: str
+    prompt: str = Field(..., min_length=1, max_length=MAX_PROMPT_CHARS)
     model: str = "qwen2.5:0.5b"
 
 
@@ -129,9 +149,11 @@ def dashboard():
 def health():
     return {
         "status": "ok",
-        "version": "3.2",
+        "version": "3.3",
         "auth_enabled": bool(FIREWALL_API_KEY),
         "rate_limit": f"{RATE_LIMIT_MAX}/{RATE_LIMIT_WINDOW_SEC}s",
+        "allowed_models": sorted(ALLOWED_MODELS),
+        "max_prompt_chars": MAX_PROMPT_CHARS,
     }
 
 
@@ -161,6 +183,15 @@ async def proxy(
     if gate_error:
         return gate_error
 
+    if body.model not in ALLOWED_MODELS:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": f"Model '{body.model}' is not allowed.",
+                "allowed_models": sorted(ALLOWED_MODELS),
+            },
+        )
+
     report = inspect_prompt(body.prompt)
     if report["action"] == "BLOCK":
         return JSONResponse(
@@ -183,6 +214,7 @@ async def proxy(
         safe_ai_text, output_redactions = redact_secrets(raw_ai_text)
         return {
             "firewall": report,
+            "model": body.model,
             "output_redactions": output_redactions,
             "ai_response": safe_ai_text,
         }
@@ -197,12 +229,24 @@ async def proxy(
 
 
 @app.get("/api/logs")
-def get_logs(limit: int = 20):
+def get_logs(
+    limit: int = Query(default=20, ge=1, le=200),
+    action: str | None = Query(default=None),
+):
     if not LOG_FILE.exists():
         return {"count": 0, "events": []}
     lines = LOG_FILE.read_text(encoding="utf-8").splitlines()
-    events = [json.loads(line) for line in lines[-limit:]]
-    return {"count": len(events), "events": list(reversed(events))}
+    events = []
+    for line in lines:
+        try:
+            item = json.loads(line)
+            if action and item.get("action") != action.upper():
+                continue
+            events.append(item)
+        except Exception:
+            continue
+    sliced = list(reversed(events[-limit:]))
+    return {"count": len(sliced), "events": sliced}
 
 
 @app.get("/api/stats")
